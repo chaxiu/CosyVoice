@@ -26,6 +26,45 @@ from cosyvoice.utils.file_utils import convert_onnx_to_trt, export_cosyvoice2_vl
 from cosyvoice.utils.common import TrtContextWrapper
 
 
+def _pick_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+_AUTOCAST_CAPABLE = {}
+
+
+def _autocast_capable(device_type: str, dtype: torch.dtype) -> bool:
+    key = (str(device_type), str(dtype))
+    cached = _AUTOCAST_CAPABLE.get(key)
+    if cached is not None:
+        return bool(cached)
+    try:
+        with torch.amp.autocast(device_type=str(device_type), dtype=dtype):
+            pass
+        _AUTOCAST_CAPABLE[key] = True
+        return True
+    except Exception:
+        _AUTOCAST_CAPABLE[key] = False
+        return False
+
+
+def _autocast(device: torch.device, enabled: bool):
+    if not enabled:
+        return nullcontext()
+    device_type = str(device.type or "cpu")
+    if device_type == "cpu":
+        dtype = torch.bfloat16
+    else:
+        dtype = torch.float16
+    if not _autocast_capable(device_type, dtype):
+        return nullcontext()
+    return torch.amp.autocast(device_type=device_type, dtype=dtype)
+
+
 class CosyVoiceModel:
 
     def __init__(self,
@@ -33,7 +72,7 @@ class CosyVoiceModel:
                  flow: torch.nn.Module,
                  hift: torch.nn.Module,
                  fp16: bool = False):
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.device = _pick_device()
         self.llm = llm
         self.flow = flow
         self.hift = hift
@@ -85,7 +124,8 @@ class CosyVoiceModel:
         if not os.path.exists(flow_decoder_estimator_model) or os.path.getsize(flow_decoder_estimator_model) == 0:
             convert_onnx_to_trt(flow_decoder_estimator_model, self.get_trt_kwargs(), flow_decoder_onnx_model, fp16)
         del self.flow.decoder.estimator
-        import tensorrt as trt
+        import importlib
+        trt = importlib.import_module("tensorrt")
         with open(flow_decoder_estimator_model, 'rb') as f:
             estimator_engine = trt.Runtime(trt.Logger(trt.Logger.INFO)).deserialize_cuda_engine(f.read())
         assert estimator_engine is not None, 'failed to load trt {}'.format(flow_decoder_estimator_model)
@@ -100,7 +140,8 @@ class CosyVoiceModel:
 
     def llm_job(self, text, prompt_text, llm_prompt_speech_token, llm_embedding, uuid):
         cur_silent_token_num, max_silent_token_num = 0, 5
-        with self.llm_context, torch.cuda.amp.autocast(self.fp16 is True and hasattr(self.llm, 'vllm') is False):
+        enabled = bool(self.fp16 is True and hasattr(self.llm, "vllm") is False and self.device.type in {"cuda", "mps"})
+        with torch.inference_mode(), self.llm_context, _autocast(self.device, enabled):
             if isinstance(text, Generator):
                 assert (self.__class__.__name__ != 'CosyVoiceModel') and not hasattr(self.llm, 'vllm'), 'streaming input text is only implemented for CosyVoice2/3 and do not support vllm!'
                 token_generator = self.llm.inference_bistream(text=text,
@@ -133,7 +174,8 @@ class CosyVoiceModel:
         self.llm_end_dict[uuid] = True
 
     def token2wav(self, token, prompt_token, prompt_feat, embedding, uuid, finalize=False, speed=1.0):
-        with torch.cuda.amp.autocast(self.fp16):
+        enabled = bool(self.fp16 is True and self.device.type in {"cuda", "mps"})
+        with torch.inference_mode(), _autocast(self.device, enabled):
             tts_mel, self.flow_cache_dict[uuid] = self.flow.inference(token=token.to(self.device, dtype=torch.int32),
                                                                       token_len=torch.tensor([token.shape[1]], dtype=torch.int32).to(self.device),
                                                                       prompt_token=prompt_token.to(self.device),
@@ -240,6 +282,11 @@ class CosyVoiceModel:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.current_stream().synchronize()
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            if getattr(torch, "mps", None) is not None and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+            if getattr(torch, "mps", None) is not None and hasattr(torch.mps, "synchronize"):
+                torch.mps.synchronize()
 
 
 class CosyVoice2Model(CosyVoiceModel):
@@ -249,7 +296,7 @@ class CosyVoice2Model(CosyVoiceModel):
                  flow: torch.nn.Module,
                  hift: torch.nn.Module,
                  fp16: bool = False):
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.device = _pick_device()
         self.llm = llm
         self.flow = flow
         self.hift = hift
@@ -286,7 +333,8 @@ class CosyVoice2Model(CosyVoiceModel):
         del self.llm.llm.model.model.layers
 
     def token2wav(self, token, prompt_token, prompt_feat, embedding, token_offset, uuid, stream=False, finalize=False, speed=1.0):
-        with torch.cuda.amp.autocast(self.fp16):
+        enabled = bool(self.fp16 is True and self.device.type in {"cuda", "mps"})
+        with torch.inference_mode(), _autocast(self.device, enabled):
             tts_mel, _ = self.flow.inference(token=token.to(self.device, dtype=torch.int32),
                                              token_len=torch.tensor([token.shape[1]], dtype=torch.int32).to(self.device),
                                              prompt_token=prompt_token.to(self.device),
@@ -387,6 +435,11 @@ class CosyVoice2Model(CosyVoiceModel):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.current_stream().synchronize()
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            if getattr(torch, "mps", None) is not None and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+            if getattr(torch, "mps", None) is not None and hasattr(torch.mps, "synchronize"):
+                torch.mps.synchronize()
 
 
 class CosyVoice3Model(CosyVoice2Model):
@@ -396,7 +449,7 @@ class CosyVoice3Model(CosyVoice2Model):
                  flow: torch.nn.Module,
                  hift: torch.nn.Module,
                  fp16: bool = False):
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.device = _pick_device()
         self.llm = llm
         self.flow = flow
         self.hift = hift
@@ -414,7 +467,8 @@ class CosyVoice3Model(CosyVoice2Model):
         self.silent_tokens = [1, 2, 28, 29, 55, 248, 494, 2241, 2242, 2322, 2323]
 
     def token2wav(self, token, prompt_token, prompt_feat, embedding, token_offset, uuid, stream=False, finalize=False, speed=1.0):
-        with torch.cuda.amp.autocast(self.fp16):
+        enabled = bool(self.fp16 is True and self.device.type in {"cuda", "mps"})
+        with torch.inference_mode(), _autocast(self.device, enabled):
             tts_mel, _ = self.flow.inference(token=token.to(self.device, dtype=torch.int32),
                                              token_len=torch.tensor([token.shape[1]], dtype=torch.int32).to(self.device),
                                              prompt_token=prompt_token.to(self.device),

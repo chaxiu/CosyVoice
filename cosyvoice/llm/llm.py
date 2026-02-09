@@ -153,14 +153,13 @@ class TransformerLM(torch.nn.Module):
             sampling: int,
             ignore_eos: bool = True,
     ):
-        num_trials, max_trials = 0, 100
-        while True:
-            top_ids = self.sampling(weighted_scores, decoded_tokens, sampling)
-            if (not ignore_eos) or (top_ids < self.speech_token_size):
-                break
-            num_trials += 1
-            if num_trials > max_trials:
-                raise RuntimeError('sampling reaches max_trials {} and still get eos when ignore_eos is True, check your input!'.format(max_trials))
+        scores = weighted_scores
+        if ignore_eos:
+            scores = weighted_scores.clone()
+            scores[self.eos_token] = -1e10
+        top_ids = self.sampling(scores, decoded_tokens, sampling)
+        if ignore_eos and top_ids >= self.speech_token_size:
+            top_ids = int(torch.argmax(scores).item())
         return top_ids
 
     @torch.inference_mode()
